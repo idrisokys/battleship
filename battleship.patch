@@ -1,0 +1,506 @@
+diff --git a/src/frameworks/audio_toolbox/audio_file.rs b/src/frameworks/audio_toolbox/audio_file.rs
+index 8734135..2ce05d4 100644
+--- a/src/frameworks/audio_toolbox/audio_file.rs
++++ b/src/frameworks/audio_toolbox/audio_file.rs
+@@ -471,7 +471,45 @@ fn AudioFileStreamOpen(
+     kAudioFileUnspecifiedError
+ }
+ 
++// AudioFileStreamOpen() always fails here, so there is never a valid stream.
++// Some games call these anyway, so they report the same error.
++fn AudioFileStreamParseBytes(
++    _env: &mut Environment,
++    _stream: MutVoidPtr,
++    _size: u32,
++    _data: MutVoidPtr,
++    _flags: u32,
++) -> OSStatus {
++    log_dbg!("TODO: AudioFileStreamParseBytes()");
++    kAudioFileUnspecifiedError
++}
++fn AudioFileStreamGetPropertyInfo(
++    _env: &mut Environment,
++    _stream: MutVoidPtr,
++    _property: u32,
++    _out_size: MutVoidPtr,
++    _out_writable: MutVoidPtr,
++) -> OSStatus {
++    kAudioFileUnspecifiedError
++}
++fn AudioFileStreamGetProperty(
++    _env: &mut Environment,
++    _stream: MutVoidPtr,
++    _property: u32,
++    _io_size: MutVoidPtr,
++    _out_data: MutVoidPtr,
++) -> OSStatus {
++    kAudioFileUnspecifiedError
++}
++fn AudioFileStreamClose(_env: &mut Environment, _stream: MutVoidPtr) -> OSStatus {
++    kAudioFileUnspecifiedError
++}
++
+ pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(AudioFileStreamParseBytes(_, _, _, _)),
++    export_c_func!(AudioFileStreamGetPropertyInfo(_, _, _, _)),
++    export_c_func!(AudioFileStreamGetProperty(_, _, _, _)),
++    export_c_func!(AudioFileStreamClose(_)),
+     export_c_func!(AudioFileOpenURL(_, _, _, _)),
+     export_c_func!(AudioFileGetPropertyInfo(_, _, _, _)),
+     export_c_func!(AudioFileGetProperty(_, _, _, _)),
+diff --git a/src/frameworks/core_animation/animation.rs b/src/frameworks/core_animation/animation.rs
+index 98437cc..99e1a78 100644
+--- a/src/frameworks/core_animation/animation.rs
++++ b/src/frameworks/core_animation/animation.rs
+@@ -27,7 +27,7 @@ use crate::frameworks::core_animation::{ca_layer::CALayerHostObject, CACurrentMe
+ use crate::frameworks::core_foundation::time::CFTimeInterval;
+ use crate::frameworks::core_graphics::cg_color::CGColorHostObject;
+ use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
+-use crate::objc::{id, msg, nil, release, retain};
++use crate::objc::{msg_class, id, msg, nil, release, retain};
+ use crate::Environment;
+ 
+ #[derive(Default)]
+@@ -140,6 +140,14 @@ impl State {
+                 }
+             }
+ 
++            // CATransition is not implemented: the new layer contents just
++            // appear without a transition effect. It has no from/to values.
++            let transition_class: id = msg_class![env; CATransition class];
++            let is_transition: bool = msg![env; animation isKindOfClass:transition_class];
++            if is_transition {
++                continue;
++            }
++
+             // Assuming all animations here are CABasicAnimation
+             // TODO: Handle other types of animations
+ 
+diff --git a/src/frameworks/core_graphics/cg_data_provider.rs b/src/frameworks/core_graphics/cg_data_provider.rs
+index e6fedca..cd64cc7 100644
+--- a/src/frameworks/core_graphics/cg_data_provider.rs
++++ b/src/frameworks/core_graphics/cg_data_provider.rs
+@@ -45,6 +45,19 @@ struct CGDataProviderSequentialCallbacks {
+ }
+ unsafe impl SafeRead for CGDataProviderSequentialCallbacks {}
+ 
++#[repr(C, packed)]
++struct CGDataProviderDirectCallbacks {
++    version: u32,
++    /// `(const void *)(*)(void *info)`
++    get_byte_pointer: GuestFunction,
++    /// `(*void)(void *info, const void *pointer)`
++    release_byte_pointer: GuestFunction,
++    /// `(size_t)(*)(void *info, void *buffer, off_t pos, size_t count)`
++    get_bytes_at_position: GuestFunction,
++    release_info: CGDataProviderReleaseInfoCallback,
++}
++unsafe impl SafeRead for CGDataProviderDirectCallbacks {}
++
+ // A CGDataProvider is supposed to be a collection of callbacks used for
+ // accessing data, but at least for now, we instead only support some specific
+ // use-cases.
+@@ -61,6 +74,13 @@ enum CGDataProviderHostObject {
+     // need a special variant for this.
+     CGImage(CGImageRef),
+     CFData(CFDataRef),
++    Direct {
++        info: MutVoidPtr,
++        size: GuestUSize,
++        get_byte_pointer: GuestFunction,
++        release_byte_pointer: GuestFunction,
++        release_info: CGDataProviderReleaseInfoCallback,
++    },
+ }
+ impl HostObject for CGDataProviderHostObject {}
+ 
+@@ -94,6 +114,11 @@ pub const CLASSES: ClassExports = objc_classes! {
+         },
+         CGDataProviderHostObject::CGImage(cg_image) => CGImageRelease(env, cg_image),
+         CGDataProviderHostObject::CFData(cf_data) => CFRelease(env, cf_data),
++        CGDataProviderHostObject::Direct { info, release_info, .. } => {
++            if !release_info.to_ptr().is_null() {
++                () = release_info.call_from_host(env, (info,));
++            }
++        },
+     }
+     env.objc.dealloc_object(this, &mut env.mem)
+ }
+@@ -201,6 +226,50 @@ pub(super) fn from_cg_image(env: &mut Environment, cg_image: CGImageRef) -> CGDa
+     )
+ }
+ 
++fn CGDataProviderCreateDirect(
++    env: &mut Environment,
++    info: MutVoidPtr,
++    size: i64, // off_t
++    callbacks: ConstPtr<CGDataProviderDirectCallbacks>,
++) -> CGDataProviderRef {
++    let callbacks = env.mem.read(callbacks);
++    let version = callbacks.version;
++    assert_eq!(version, 0);
++    let get_byte_pointer = callbacks.get_byte_pointer;
++    // TODO: support providers that only have getBytesAtPosition
++    assert!(!get_byte_pointer.to_ptr().is_null());
++    let class = env
++        .objc
++        .get_known_class("_touchHLE_CGDataProvider", &mut env.mem);
++    env.objc.alloc_object(
++        class,
++        Box::new(CGDataProviderHostObject::Direct {
++            info,
++            size: size.try_into().unwrap(),
++            get_byte_pointer,
++            release_byte_pointer: callbacks.release_byte_pointer,
++            release_info: callbacks.release_info,
++        }),
++        &mut env.mem,
++    )
++}
++
++/// Ask the guest for the current contents of a direct-access provider.
++fn direct_byte_pointer(
++    env: &mut Environment,
++    info: MutVoidPtr,
++    get: GuestFunction,
++    release: GuestFunction,
++) -> ConstVoidPtr {
++    let data: ConstVoidPtr = get.call_from_host(env, (info,));
++    // The guest memory stays valid while the host reads it, because no guest
++    // code runs in between.
++    if !release.to_ptr().is_null() {
++        () = release.call_from_host(env, (info, data));
++    }
++    data
++}
++
+ /// Generic interface for host code.
+ pub(super) fn borrow_bytes(env: &mut Environment, provider: CGDataProviderRef) -> &[u8] {
+     match *env.objc.borrow(provider) {
+@@ -215,6 +284,16 @@ pub(super) fn borrow_bytes(env: &mut Environment, provider: CGDataProviderRef) -
+             let size = CFDataGetLength(env, cf_data);
+             env.mem.bytes_at(data, size.try_into().unwrap())
+         }
++        CGDataProviderHostObject::Direct {
++            info,
++            size,
++            get_byte_pointer,
++            release_byte_pointer,
++            ..
++        } => {
++            let data = direct_byte_pointer(env, info, get_byte_pointer, release_byte_pointer);
++            env.mem.bytes_at(data.cast(), size)
++        }
+     }
+ }
+ 
+@@ -245,6 +324,21 @@ fn CGDataProviderCopyData(env: &mut Environment, provider: CGDataProviderRef) ->
+             let size = CFDataGetLength(env, cf_data);
+             CFDataCreate(env, kCFAllocatorDefault, data.cast(), size)
+         }
++        CGDataProviderHostObject::Direct {
++            info,
++            size,
++            get_byte_pointer,
++            release_byte_pointer,
++            ..
++        } => {
++            let data = direct_byte_pointer(env, info, get_byte_pointer, release_byte_pointer);
++            CFDataCreate(
++                env,
++                kCFAllocatorDefault,
++                data.cast(),
++                size.try_into().unwrap(),
++            )
++        }
+     }
+ }
+ 
+@@ -289,6 +383,7 @@ pub const FUNCTIONS: FunctionExports = &[
+     export_c_func!(CGDataProviderRelease(_)),
+     export_c_func!(CGDataProviderCreateSequential(_, _)),
+     export_c_func!(CGDataProviderCreateWithData(_, _, _, _)),
++    export_c_func!(CGDataProviderCreateDirect(_, _, _)),
+     export_c_func!(CGDataProviderCopyData(_)),
+     export_c_func!(CGDataProviderCreateWithFilename(_)),
+     export_c_func!(CGDataProviderCreateWithURL(_)),
+diff --git a/src/frameworks/core_graphics/cg_image.rs b/src/frameworks/core_graphics/cg_image.rs
+index a6b936a..c0644fa 100644
+--- a/src/frameworks/core_graphics/cg_image.rs
++++ b/src/frameworks/core_graphics/cg_image.rs
+@@ -135,7 +135,15 @@ fn CGImageCreate(
+     assert_eq!(alpha_info | byte_order, bitmap_info); // TODO
+     match byte_order {
+         kCGImageByteOrderDefault | kCGImageByteOrder32Big => {
+-            assert_eq!(alpha_info, kCGImageAlphaPremultipliedLast); // TODO
++            // Battleship passes "no alpha" for its 32-bit framebuffer: treat
++            // the fourth byte as unused and the image as opaque.
++            if alpha_info == kCGImageAlphaNone || alpha_info == kCGImageAlphaNoneSkipLast {
++                for chunk in pixels.as_chunks_mut::<4>().0 {
++                    chunk[3] = 0xFF;
++                }
++            } else {
++                assert_eq!(alpha_info, kCGImageAlphaPremultipliedLast); // TODO
++            }
+         }
+         kCGImageByteOrder32Little => {
+             // TODO: fix CGImageGetAlphaInfo()
+diff --git a/src/frameworks/foundation/ns_string.rs b/src/frameworks/foundation/ns_string.rs
+index 99906b0..4bf642a 100644
+--- a/src/frameworks/foundation/ns_string.rs
++++ b/src/frameworks/foundation/ns_string.rs
+@@ -1385,7 +1385,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+              length:(NSUInteger)len
+            encoding:(NSStringEncoding)encoding {
+     // TODO: error handling
+-    let slice = env.mem.bytes_at(bytes, len);
++    // NULL with a length of zero is valid and means an empty string.
++    let slice = if len == 0 {
++        &[]
++    } else {
++        env.mem.bytes_at(bytes, len)
++    };
+     let host_object = StringHostObject::decode(Cow::Borrowed(slice), encoding);
+ 
+     *env.objc.borrow_mut(this) = host_object;
+@@ -1605,7 +1610,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+              length:(NSUInteger)len
+            encoding:(NSStringEncoding)encoding {
+     // TODO: error handling
+-    let slice = env.mem.bytes_at(bytes, len);
++    // NULL with a length of zero is valid and means an empty string.
++    let slice = if len == 0 {
++        &[]
++    } else {
++        env.mem.bytes_at(bytes, len)
++    };
+     let host_object = StringHostObject::decode(Cow::Borrowed(slice), encoding);
+ 
+     *env.objc.borrow_mut(this) = host_object;
+diff --git a/src/frameworks/uikit.rs b/src/frameworks/uikit.rs
+index c8e6773..8401ff2 100644
+--- a/src/frameworks/uikit.rs
++++ b/src/frameworks/uikit.rs
+@@ -151,7 +151,17 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
+                 let responder = env.framework_state.uikit.ui_responder.first_responder;
+                 let class = msg![env; responder class];
+                 let ui_text_field_class = env.objc.get_known_class("UITextField", &mut env.mem);
+-                if !responder.is_null() && env.objc.class_is_subclass_of(class, ui_text_field_class)
++                let ui_text_view_class = env.objc.get_known_class("UITextView", &mut env.mem);
++                if !responder.is_null() && env.objc.class_is_subclass_of(class, ui_text_view_class)
++                {
++                    let input = match &text_event {
++                        TextInputEvent::Text(text) => Some(text.as_str()),
++                        TextInputEvent::Backspace => None,
++                        TextInputEvent::Return => Some("\n"),
++                    };
++                    ui_view::ui_scroll_view::ui_text_view::handle_input(env, responder, input);
++                } else if !responder.is_null()
++                    && env.objc.class_is_subclass_of(class, ui_text_field_class)
+                 {
+                     match text_event {
+                         TextInputEvent::Text(text) => {
+diff --git a/src/frameworks/uikit/ui_view/ui_scroll_view/ui_text_view.rs b/src/frameworks/uikit/ui_view/ui_scroll_view/ui_text_view.rs
+index 7271750..1240831 100644
+--- a/src/frameworks/uikit/ui_view/ui_scroll_view/ui_text_view.rs
++++ b/src/frameworks/uikit/ui_view/ui_scroll_view/ui_text_view.rs
+@@ -5,10 +5,11 @@
+  */
+ //! `UITextView`.
+ 
++use crate::frameworks::foundation::NSInteger;
+ use crate::frameworks::core_graphics::cg_context::CGContextSetRGBFillColor;
+ use crate::frameworks::core_graphics::cg_geometry::CGPointZero;
+ use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
+-use crate::frameworks::foundation::ns_string::to_rust_string;
++use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
+ use crate::frameworks::foundation::{NSRange, NSUInteger};
+ use crate::frameworks::uikit::ui_color;
+ use crate::frameworks::uikit::ui_font::{
+@@ -21,6 +22,7 @@ use crate::objc::{
+     id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes, release,
+     retain, todo_objc_setter, ClassExports, NSZonePtr,
+ };
++use crate::objc::{msg_send, SEL};
+ use crate::Environment;
+ 
+ type UIDataDetectorTypes = NSUInteger;
+@@ -41,7 +43,7 @@ impl Default for UITextViewHostObject {
+     fn default() -> Self {
+         UITextViewHostObject {
+             superclass: Default::default(),
+-            editable: false,
++            editable: true,
+             font: nil,
+             text: nil,
+             text_color: nil,
+@@ -50,6 +52,69 @@ impl Default for UITextViewHostObject {
+     }
+ }
+ 
++fn notify_delegate(env: &mut Environment, this: id, selector: &str) {
++    let delegate: id = msg![env; this delegate];
++    let sel: SEL = env
++        .objc
++        .register_host_selector(selector.to_string(), &mut env.mem);
++    let responds: bool = msg![env; delegate respondsToSelector:sel];
++    if delegate != nil && responds {
++        () = msg_send(env, (delegate, sel, this));
++    }
++}
++
++/// Apply a keyboard edit: `Some` appends text, [None] is backspace.
++pub fn handle_input(env: &mut Environment, this: id, input: Option<&str>) {
++    let old: id = msg![env; this text];
++    let mut new_text = if old == nil {
++        String::new()
++    } else {
++        to_rust_string(env, old).to_string()
++    };
++    let end: NSUInteger = new_text.encode_utf16().count().try_into().unwrap();
++    let range = match input {
++        Some(text) => {
++            new_text.push_str(text);
++            NSRange {
++                location: end,
++                length: 0,
++            }
++        }
++        None => {
++            let Some(c) = new_text.pop() else {
++                return;
++            };
++            let length = c.len_utf16() as NSUInteger;
++            NSRange {
++                location: end - length,
++                length,
++            }
++        }
++    };
++
++    let delegate: id = msg![env; this delegate];
++    let sel: SEL = env.objc.register_host_selector(
++        "textView:shouldChangeTextInRange:replacementText:".to_string(),
++        &mut env.mem,
++    );
++    let responds: bool = msg![env; delegate respondsToSelector:sel];
++    if delegate != nil && responds {
++        let replacement = from_rust_string(env, input.unwrap_or("").to_string());
++        let allowed: bool = msg![env; delegate textView:this
++                                 shouldChangeTextInRange:range
++                                         replacementText:replacement];
++        release(env, replacement);
++        if !allowed {
++            return;
++        }
++    }
++
++    let new_text = from_rust_string(env, new_text);
++    () = msg![env; this setText:new_text];
++    release(env, new_text);
++    notify_delegate(env, this, "textViewDidChange:");
++}
++
+ // Update contentOffset and contentSize when anything that potentially affects
+ // contentSize like font and text change.
+ fn update_scroll(env: &mut Environment, this: id) {
+@@ -100,6 +165,10 @@ pub const CLASSES: ClassExports = objc_classes! {
+ }
+ 
+ - (())dealloc {
++    if env.framework_state.uikit.ui_responder.first_responder == this {
++        env.framework_state.uikit.ui_responder.first_responder = nil;
++        env.on_parent_stack_in_coroutine(|window, _| window.stop_text_input());
++    }
+     let UITextViewHostObject {
+         superclass: _,
+         editable: _,
+@@ -115,6 +184,45 @@ pub const CLASSES: ClassExports = objc_classes! {
+     msg_super![env; this dealloc]
+ }
+ 
++// UITextInputTraits. These only affect the on-screen keyboard's behaviour.
++- (())setKeyboardType:(NSInteger)type_ {
++    log_dbg!("TODO: [(UITextView*){:?} setKeyboardType:{}]", this, type_);
++}
++- (())setAutocorrectionType:(NSInteger)type_ {
++    log_dbg!("TODO: [(UITextView*){:?} setAutocorrectionType:{}]", this, type_);
++}
++- (())setAutocapitalizationType:(NSInteger)type_ {
++    log_dbg!("TODO: [(UITextView*){:?} setAutocapitalizationType:{}]", this, type_);
++}
++
++// Keyboard input
++
++- (bool)becomeFirstResponder {
++    if !env.objc.borrow::<UITextViewHostObject>(this).editable {
++        return false;
++    }
++    if env.framework_state.uikit.ui_responder.first_responder == this {
++        return true;
++    }
++    env.framework_state.uikit.ui_responder.first_responder = this;
++    env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
++    notify_delegate(env, this, "textViewDidBeginEditing:");
++    true
++}
++- (bool)resignFirstResponder {
++    if env.framework_state.uikit.ui_responder.first_responder != this {
++        return true;
++    }
++    env.framework_state.uikit.ui_responder.first_responder = nil;
++    env.on_parent_stack_in_coroutine(|window, _| window.stop_text_input());
++    notify_delegate(env, this, "textViewDidEndEditing:");
++    true
++}
++- (())touchesEnded:(id)touches withEvent:(id)event {
++    let _: () = msg_super![env; this touchesEnded:touches withEvent:event];
++    let _: bool = msg![env; this becomeFirstResponder];
++}
++
+ - (id)text {
+     env.objc.borrow::<UITextViewHostObject>(this).text
+ }
+diff --git a/src/gles/gles1_on_gl2.rs b/src/gles/gles1_on_gl2.rs
+index 8f99107..4601015 100644
+--- a/src/gles/gles1_on_gl2.rs
++++ b/src/gles/gles1_on_gl2.rs
+@@ -805,6 +805,12 @@ impl GLES for GLES1OnGL2<'_> {
+         gl21::GetPointerv(pname, params as *mut _ as *const _);
+     }
+     unsafe fn Hint(&mut self, target: GLenum, mode: GLenum) {
++        // GL_POLYGON_SMOOTH_HINT is not part of OpenGL ES 1.1, but some games
++        // set it anyway. A hint has no required effect, so ignore it.
++        if target == gl21::POLYGON_SMOOTH_HINT {
++            log_dbg!("Ignoring glHint({:#x}, {:#x})", target, mode);
++            return;
++        }
+         assert!([
+             gl21::FOG_HINT,
+             gl21::GENERATE_MIPMAP_HINT,
+diff --git a/src/libc/stdio.rs b/src/libc/stdio.rs
+index 89313b3..9dd0354 100644
+--- a/src/libc/stdio.rs
++++ b/src/libc/stdio.rs
+@@ -333,12 +333,16 @@ fn fputc(env: &mut Environment, c: i32, stream: MutPtr<FILE>) -> i32 {
+     // TODO: handle errno properly
+     set_errno(env, 0);
+ 
+-    let ptr: MutPtr<u8> = env.mem.alloc_and_write(c.try_into().unwrap());
+-    let res = fwrite(env, ptr.cast_const().cast(), 1, 1, stream)
+-        .try_into()
+-        .unwrap();
++    // C converts the argument to unsigned char, so negative values are valid.
++    let byte = c as u8;
++    let ptr: MutPtr<u8> = env.mem.alloc_and_write(byte);
++    let written = fwrite(env, ptr.cast_const().cast(), 1, 1, stream);
+     env.mem.free(ptr.cast());
+-    res
++    if written == 1 {
++        byte.into()
++    } else {
++        EOF
++    }
+ }
+ 
+ // From man page,
